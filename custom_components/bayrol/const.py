@@ -1710,6 +1710,14 @@ SENSOR_TYPES_PM5_CHLORINE = {
             "7427",  # Auto
         ],
     },
+        "5.6058": {
+        "name": "IN4 Status",
+        "device_class": None,
+        "state_class": None,
+        "coefficient": None,
+        "unit_of_measurement": None,
+        "entity_type": "sensor",
+    },
     "5.6012": {
         "name": "pH Pump Status",
         "device_class": None,
