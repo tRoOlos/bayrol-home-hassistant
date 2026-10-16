@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import logging
-import json
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.device_registry import DeviceInfo
 
@@ -24,6 +24,7 @@ from .const import (
     PM5_TEXT_TO_MQTT_MAPPING,
 )
 from .helpers import normalize_entity_id_part
+from .pump import get_pump_setup
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,8 +34,16 @@ def _handle_select_value(select, value):
     _LOGGER.debug("Received MQTT value: %s for select: %s", value, select._attr_name)
     _LOGGER.debug("Available options: %s", select._attr_options)
 
-    # Try to find the value in the device-specific mappings and store the TEXT value
-    if select._config_entry.data[BAYROL_DEVICE_TYPE] == "PM5 Chlorine":
+    # Prefer a topic-specific mapping when one is configured.
+    if str(value) in select._mqtt_to_value:
+        select._attr_current_option = select._mqtt_to_value[str(value)]
+        _LOGGER.debug(
+            "Topic-specific mapping found: %s -> %s",
+            value,
+            select._attr_current_option,
+        )
+    # Otherwise use the device-specific mappings and store the TEXT value.
+    elif select._config_entry.data[BAYROL_DEVICE_TYPE] == "PM5 Chlorine":
         if str(value) in PM5_MQTT_TO_TEXT_MAPPING:
             select._attr_current_option = PM5_MQTT_TO_TEXT_MAPPING[str(value)]
             _LOGGER.debug(
@@ -113,7 +122,14 @@ async def async_setup_entry(
 
     if device_type == "Automatic SALT":
         for select_type, select_config in SENSOR_TYPES_AUTOMATIC_SALT.items():
-            if select_config.get("entity_type") == "select":
+            if select_config.get("filtration"):
+                entities.append(
+                    BayrolFiltrationSelect(
+                        config_entry, select_type, select_config, mqtt_manager,
+                        get_pump_setup(hass, config_entry, SENSOR_TYPES_AUTOMATIC_SALT),
+                    )
+                )
+            elif select_config.get("entity_type") == "select":
                 topic = select_type
                 select = BayrolSelect(config_entry, select_type, select_config, topic)
                 mqtt_manager.subscribe(
@@ -122,7 +138,14 @@ async def async_setup_entry(
                 entities.append(select)
     elif device_type == "Automatic Cl-pH":
         for select_type, select_config in SENSOR_TYPES_AUTOMATIC_CL_PH.items():
-            if select_config.get("entity_type") == "select":
+            if select_config.get("filtration"):
+                entities.append(
+                    BayrolFiltrationSelect(
+                        config_entry, select_type, select_config, mqtt_manager,
+                        get_pump_setup(hass, config_entry, SENSOR_TYPES_AUTOMATIC_CL_PH),
+                    )
+                )
+            elif select_config.get("entity_type") == "select":
                 topic = select_type
                 select = BayrolSelect(config_entry, select_type, select_config, topic)
                 mqtt_manager.subscribe(
@@ -131,7 +154,18 @@ async def async_setup_entry(
                 entities.append(select)
     elif device_type == "PM5 Chlorine":
         for select_type, select_config in SENSOR_TYPES_PM5_CHLORINE.items():
-            if select_config.get("entity_type") == "select":
+            if select_config.get("mode_select"):
+                select = BayrolOutModeSelect(
+                    config_entry, select_type, select_config
+                )
+                mqtt_manager.subscribe(
+                    select_type, lambda v, s=select: _handle_select_value(s, v)
+                )
+                mqtt_manager.subscribe(
+                    select_config["available_topic"], select.handle_available
+                )
+                entities.append(select)
+            elif select_config.get("entity_type") == "select":
                 topic = select_type
                 select = BayrolSelect(config_entry, select_type, select_config, topic)
                 mqtt_manager.subscribe(
@@ -144,6 +178,8 @@ async def async_setup_entry(
 
 class BayrolSelect(SelectEntity):
     """Representation of a Bayrol select entity."""
+
+    _attr_should_poll = False
 
     def __init__(self, config_entry, select_type, select_config, topic):
         """Initialize the select entity."""
@@ -173,14 +209,32 @@ class BayrolSelect(SelectEntity):
         # Convert display text back to MQTT value based on device type
         mqtt_value = None
 
-        if self._config_entry.data[BAYROL_DEVICE_TYPE] == "PM5 Chlorine":
+        # Prefer a topic-specific mapping when one is configured.
+        if self._mqtt_to_value:
+            value_to_mqtt = {
+                display_value: mapped_mqtt_value
+                for mapped_mqtt_value, display_value in self._mqtt_to_value.items()
+            }
+            mqtt_value = value_to_mqtt.get(option)
+            if mqtt_value is not None:
+                _LOGGER.debug(
+                    "Topic-specific text mapping: %s -> %s", option, mqtt_value
+                )
+
+        if (
+            mqtt_value is None
+            and self._config_entry.data[BAYROL_DEVICE_TYPE] == "PM5 Chlorine"
+        ):
             # Use PM5 specific mappings
             if option in PM5_TEXT_TO_MQTT_MAPPING:
                 mqtt_value = PM5_TEXT_TO_MQTT_MAPPING[option]
                 _LOGGER.debug("PM5 text mapping: %s -> %s", option, mqtt_value)
         elif (
-            self._config_entry.data[BAYROL_DEVICE_TYPE] == "Automatic Cl-pH"
-            or self._config_entry.data[BAYROL_DEVICE_TYPE] == "Automatic SALT"
+            mqtt_value is None
+            and (
+                self._config_entry.data[BAYROL_DEVICE_TYPE] == "Automatic Cl-pH"
+                or self._config_entry.data[BAYROL_DEVICE_TYPE] == "Automatic SALT"
+            )
         ):
             # Use Automatic specific mappings
             if option in AUTOMATIC_TEXT_TO_MQTT_MAPPING:
@@ -229,16 +283,9 @@ class BayrolSelect(SelectEntity):
             )
             return
 
-        # Update the current option to the TEXT value (user's selection)
-        self._attr_current_option = option
-
-        # Publish the new value to the MQTT topic
-        topic = f"d02/{self._config_entry.data[BAYROL_DEVICE_ID]}/s/{self._state_topic}"
-        payload = f'{{"t":"{self._state_topic}","v":{mqtt_value}}}'
         self.hass.data[DOMAIN][self._config_entry.entry_id][
             "mqtt_manager"
-        ].client.publish(topic, payload)
-        _LOGGER.debug("Published MQTT message: %s", payload)
+        ].set_value(self._state_topic, mqtt_value)
 
     @property
     def options(self) -> list[str]:
@@ -249,7 +296,10 @@ class BayrolSelect(SelectEntity):
             # Convert option to string for mapping lookup
             option_str = str(option)
 
-            if self._config_entry.data[BAYROL_DEVICE_TYPE] == "PM5 Chlorine":
+            if option_str in self._mqtt_to_value:
+                # Prefer a topic-specific mapping when one is configured
+                display_options.append(self._mqtt_to_value[option_str])
+            elif self._config_entry.data[BAYROL_DEVICE_TYPE] == "PM5 Chlorine":
                 # Use PM5 specific mappings
                 if option_str in PM5_MQTT_TO_TEXT_MAPPING:
                     display_options.append(PM5_MQTT_TO_TEXT_MAPPING[option_str])
@@ -281,3 +331,122 @@ class BayrolSelect(SelectEntity):
             identifiers={(DOMAIN, self._config_entry.data[BAYROL_DEVICE_ID])},
             manufacturer="Bayrol",
         )
+
+
+class BayrolFiltrationSelect(SelectEntity):
+    """Filtration mode, written to the datapoint matching the pump setup.
+
+    Unavailable while the device reports no Smart&Easy filter pump (or the
+    setup is not known yet). Keeps the unique_id of the former 5.184 select.
+    """
+
+    _attr_should_poll = False
+
+    def __init__(self, config_entry, key, config, mqtt_manager, pump_setup):
+        """Initialize the filtration mode select."""
+        self._config_entry = config_entry
+        self._mqtt_manager = mqtt_manager
+        self._pump_setup = pump_setup
+        self._mode_options: dict[str, dict[str, str]] = config["mode_options"]
+        self._mode_values: dict[str, str] = {}
+        self._attr_name = config.get("name", key)
+        self._attr_unique_id = f"{config_entry.entry_id}_{key}"
+        device_id = normalize_entity_id_part(config_entry.data[BAYROL_DEVICE_ID])
+        name = normalize_entity_id_part(config.get("name", key))
+        self.entity_id = f"select.bayrol_{device_id}_{name}"
+        for topic in config["mode_topics"].values():
+            mqtt_manager.subscribe(
+                topic, lambda v, t=topic: self._on_mode_value(t, v)
+            )
+        pump_setup.add_listener(self._update_state)
+
+    def _on_mode_value(self, topic: str, value) -> None:
+        self._mode_values[topic] = str(value)
+        self._update_state()
+
+    def _update_state(self) -> None:
+        if self.hass is not None:
+            self.schedule_update_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Only available when the device reports a filter pump setup."""
+        return self._pump_setup.mode_topic is not None
+
+    @property
+    def options(self) -> list[str]:
+        """Options of the active filtration mode datapoint."""
+        topic = self._pump_setup.mode_topic
+        if topic is None:
+            return []
+        return list(self._mode_options[topic].values())
+
+    @property
+    def current_option(self) -> str | None:
+        """Mode reported by the device on the active datapoint."""
+        topic = self._pump_setup.mode_topic
+        if topic is None:
+            return None
+        return self._mode_options[topic].get(self._mode_values.get(topic, ""))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str | None]:
+        """Expose the detected setup for diagnostics."""
+        return {
+            "mode_datapoint": self._pump_setup.mode_topic,
+            "variable_speed_pump": self._pump_setup.vsp_used,
+            "temperature_sensor": self._pump_setup.temp_used,
+            "pump_output": self._pump_setup.pump_out,
+        }
+
+    async def async_select_option(self, option: str) -> None:
+        """Send the mode to the active filtration mode datapoint."""
+        topic = self._pump_setup.mode_topic
+        if topic is None:
+            raise HomeAssistantError("No Smart&Easy filter pump detected")
+        codes = {text: code for code, text in self._mode_options[topic].items()}
+        if option not in codes:
+            raise HomeAssistantError(f"Invalid filtration mode: {option}")
+        self._mqtt_manager.set_value(topic, codes[option])
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Device info."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._config_entry.data[BAYROL_DEVICE_ID])},
+            manufacturer="Bayrol",
+        )
+
+
+class BayrolOutModeSelect(BayrolSelect):
+    """PM5 output mode (On/Off/Auto), next to the three Out buttons.
+
+    Unavailable while the device reports the output as not available, e.g.
+    when it is assigned to a function such as backwash (#55).
+    """
+
+    MODES = {"7408": "On", "7407": "Off", "7427": "Auto"}
+    NOT_AVAILABLE = "7004"
+
+    def __init__(self, config_entry, topic, out_config):
+        """Initialize the output mode select."""
+        name = f"{out_config.get('name', topic)} Mode"
+        super().__init__(
+            config_entry,
+            topic,
+            {"name": name, "options": list(self.MODES), "mqtt_values": self.MODES},
+            topic,
+        )
+        self._attr_unique_id = f"{config_entry.entry_id}_{topic}_mode"
+        self._output_available: bool | None = None
+
+    def handle_available(self, value) -> None:
+        """Follow the device's availability report (7003 Yes / 7004 No)."""
+        self._output_available = str(value) != self.NOT_AVAILABLE
+        if self.hass is not None:
+            self.schedule_update_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Unavailable only when the device reports the output as not usable."""
+        return self._output_available is not False

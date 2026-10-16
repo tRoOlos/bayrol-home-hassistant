@@ -1,12 +1,16 @@
 {
   "domain": "bayrol",
   "name": "Bayrol",
-  "codeowners": ["@QuantumHome"],
+  "codeowners": [
+    "@0xQuantumHome"
+  ],
   "config_flow": true,
   "dependencies": [],
   "documentation": "https://github.com/0xQuantumHome/bayrol-home-hassistant",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/0xQuantumHome/bayrol-home-hassistant/issues",
-  "requirements": ["paho-mqtt==2.1.0", "aiohttp"],
-  "version": "0.7.1"
+  "requirements": [
+    "paho-mqtt>=2.1.0"
+  ],
+  "version": "0.9.7.dev0"
 }
